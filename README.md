@@ -6,6 +6,19 @@
 - **低频省电**：任务栏默认每 **120 秒** 刷新一次，插拔充电线即时更新（充电显示 `XX %+`），断电/重启保留本地缓存。
 - **轻量化**：单文件 ~20 KB 原生 x64 DLL，零外部运行库依赖；悬停可查看 2.4G 信号强度（dBm）与当前 DPI。
 
+## 效果预览
+
+**任务栏显示**
+
+![任务栏显示效果](docs/taskbar.png)
+
+**插件选项与连接详情**
+
+<p>
+  <img src="docs/options.png" alt="选项设置" height="190" />
+  <img src="docs/details.png" alt="连接详情" height="190" />
+</p>
+
 ## 安装使用
 
 1. 在 [Releases](https://github.com/zzy0302/TrafficMonitor-Rapoo-Battery/releases) 下载 `RapooBattery.dll`（仅支持 64 位 TrafficMonitor，实测 V1.86 x64）。
@@ -16,7 +29,7 @@
 
 ## 配置
 
-首次收到有效电量后，会在插件/配置目录自动生成 `RapooBattery.ini`，可按需修改刷新周期（单位：秒，范围 `5`–`3600`）：
+可在 **选项设置 → 常规设置 → 插件管理 → 选项** 中直接修改刷新间隔（范围 `5`–`3600` 秒，默认 `120` 秒），也可手动编辑配置目录下的 `RapooBattery.ini`：
 
 ```ini
 [settings]

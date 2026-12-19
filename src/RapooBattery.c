@@ -26,9 +26,11 @@
 #define HIDP_STATUS_SUCCESS ((NTSTATUS)0x00110000L)
 #endif
 
-#define PLUGIN_VERSION          "1.0.0"
+#define PLUGIN_VERSION          "1.1.0"
 #define PLUGIN_REPO_URL         "https://github.com/zzy0302/TrafficMonitor-Rapoo-Battery"
 #define PLUGIN_INI_NAME         "RapooBattery.ini"
+
+#define IDC_EDIT_REFRESH        1001
 
 #define DEFAULT_REFRESH_SEC     120
 #define MIN_REFRESH_SEC         5
@@ -257,6 +259,20 @@ static void WriteIniInt(const WCHAR* section, const WCHAR* key, int32_t val, con
     numBuf[0] = 0;
     wstr_append_int(numBuf, 32, val);
     WritePrivateProfileStringW(section, key, numBuf, path);
+}
+
+static void SaveSettingsToIni(void) {
+    WCHAR iniPath[MAX_PATH];
+    uint32_t ref_sec;
+
+    EnterCriticalSection(&g_lock);
+    if (g_ini_path[0] == 0) BuildDefaultIniPath();
+    wstr_copy(iniPath, MAX_PATH, g_ini_path);
+    ref_sec = g_refresh_seconds;
+    LeaveCriticalSection(&g_lock);
+
+    if (iniPath[0] == 0) return;
+    WriteIniInt(WSTR("settings"), WSTR("refresh_seconds"), (int32_t)ref_sec, iniPath);
 }
 
 static void SaveStateToIni(void) {
@@ -553,6 +569,15 @@ static void ScanRapooInterfaces(HidSlot* slots, uint8_t* detailBuf, DWORD detail
         slots[freeIdx].pending = FALSE;
         wstr_copy(slots[freeIdx].product_name, 64, prodName);
         wstr_copy(slots[freeIdx].path, 384, devPath);
+
+        EnterCriticalSection(&g_lock);
+        if (g_state.usb_pid == 0) {
+            g_state.usb_pid = attr.ProductID;
+            if (prodName[0]) {
+                wstr_copy(g_state.product_name, 64, prodName);
+            }
+        }
+        LeaveCriticalSection(&g_lock);
     }
 
     SetupDiDestroyDeviceInfoList(devInfo);
@@ -1002,9 +1027,214 @@ static void TM_ABI Plugin_DataRequired(void* self) {
     SyncUiStrings(0);
 }
 
+/* =========================================================================
+ * Native Win32 Options Dialog (in-memory DLGTEMPLATE, zero .rc dependency)
+ * ========================================================================= */
+
+typedef struct OptionsDialogCtx {
+    HFONT    hFont;
+    uint32_t refresh_sec;
+    int32_t  changed;
+} OptionsDialogCtx;
+
+static HWND CreateDlgCtrlDlu(
+    HWND hDlg,
+    HFONT hFont,
+    const WCHAR* cls,
+    const WCHAR* text,
+    DWORD style,
+    DWORD exStyle,
+    int x, int y, int w, int h,
+    int id
+) {
+    RECT rc;
+    HWND hCtrl;
+    rc.left = x;
+    rc.top = y;
+    rc.right = x + w;
+    rc.bottom = y + h;
+    MapDialogRect(hDlg, &rc);
+    hCtrl = CreateWindowExW(
+        exStyle, cls, text, WS_CHILD | WS_VISIBLE | style,
+        rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top,
+        hDlg, (HMENU)(intptr_t)id, g_hModule, NULL
+    );
+    if (hCtrl && hFont) {
+        SendMessageW(hCtrl, WM_SETFONT, (WPARAM)hFont, FALSE);
+    }
+    return hCtrl;
+}
+
+static void FormatOptionsStatusLine(WCHAR* buf, size_t cap) {
+    MouseSharedState snap;
+    EnterCriticalSection(&g_lock);
+    snap = g_state;
+    LeaveCriticalSection(&g_lock);
+
+    buf[0] = 0;
+    if (!snap.receiver_online && !snap.has_percent) {
+        wstr_cat(buf, cap, WSTR("未检测到接收器"));
+        return;
+    }
+    if (snap.usb_pid != 0) {
+        wstr_cat(buf, cap, WSTR("24AE:"));
+        wstr_append_hex16(buf, cap, snap.usb_pid);
+    } else if (snap.receiver_online) {
+        wstr_cat(buf, cap, WSTR("已连接"));
+    } else {
+        wstr_cat(buf, cap, WSTR("离线缓存"));
+    }
+    if (snap.has_percent && snap.percent >= 0) {
+        wstr_cat(buf, cap, WSTR("  ·  "));
+        wstr_append_int(buf, cap, snap.percent);
+        wstr_cat(buf, cap, snap.charging ? WSTR("%+") : WSTR("%"));
+    }
+    if (snap.x_cpi > 0) {
+        wstr_cat(buf, cap, WSTR("  ·  "));
+        wstr_append_int(buf, cap, snap.x_cpi);
+        wstr_cat(buf, cap, WSTR(" DPI"));
+    }
+    if (snap.rf_connected && snap.rf_rssi > 0) {
+        wstr_cat(buf, cap, WSTR("  ·  -"));
+        wstr_append_int(buf, cap, snap.rf_rssi);
+        wstr_cat(buf, cap, WSTR(" dBm"));
+    }
+}
+
+static INT_PTR TM_ABI OptionsDlgProc(HWND hDlg, UINT msg, WPARAM wParam, LPARAM lParam) {
+    OptionsDialogCtx* ctx = (OptionsDialogCtx*)GetWindowLongPtrW(hDlg, GWLP_USERDATA);
+
+    if (msg == WM_SETFONT) {
+        SetPropW(hDlg, WSTR("RBFont"), (HANDLE)wParam);
+        return TRUE;
+    }
+
+    if (msg == WM_INITDIALOG) {
+        WCHAR numBuf[16];
+        WCHAR statusBuf[128];
+        HWND hEdit;
+
+        ctx = (OptionsDialogCtx*)lParam;
+        SetWindowLongPtrW(hDlg, GWLP_USERDATA, (LONG_PTR)ctx);
+        ctx->hFont = (HFONT)GetPropW(hDlg, WSTR("RBFont"));
+
+        numBuf[0] = 0;
+        wstr_append_int(numBuf, 16, (int32_t)ctx->refresh_sec);
+        FormatOptionsStatusLine(statusBuf, 128);
+
+        CreateDlgCtrlDlu(hDlg, ctx->hFont, WSTR("STATIC"), WSTR("刷新间隔 (秒):"),
+            SS_LEFT, 0, 12, 15, 58, 12, -1);
+        hEdit = CreateDlgCtrlDlu(hDlg, ctx->hFont, WSTR("EDIT"), numBuf,
+            ES_NUMBER | ES_AUTOHSCROLL | WS_TABSTOP, WS_EX_CLIENTEDGE,
+            74, 12, 52, 14, IDC_EDIT_REFRESH);
+        CreateDlgCtrlDlu(hDlg, ctx->hFont, WSTR("STATIC"), WSTR("5 - 3600"),
+            SS_LEFT, 0, 132, 15, 48, 12, -1);
+
+        CreateDlgCtrlDlu(hDlg, ctx->hFont, WSTR("STATIC"), WSTR("设备状态:"),
+            SS_LEFT, 0, 12, 37, 58, 12, -1);
+        CreateDlgCtrlDlu(hDlg, ctx->hFont, WSTR("STATIC"), statusBuf,
+            SS_LEFT, 0, 74, 37, 134, 12, -1);
+
+        CreateDlgCtrlDlu(hDlg, ctx->hFont, WSTR("BUTTON"), WSTR("确定"),
+            BS_DEFPUSHBUTTON | WS_TABSTOP, 0, 106, 62, 48, 16, IDOK);
+        CreateDlgCtrlDlu(hDlg, ctx->hFont, WSTR("BUTTON"), WSTR("取消"),
+            BS_PUSHBUTTON | WS_TABSTOP, 0, 160, 62, 48, 16, IDCANCEL);
+
+        if (hEdit) {
+            SendMessageW(hEdit, EM_SETLIMITTEXT, 4, 0);
+            SetFocus(hEdit);
+            SendMessageW(hEdit, EM_SETSEL, 0, -1);
+            return FALSE;
+        }
+        return TRUE;
+    }
+
+    if (msg == WM_COMMAND) {
+        WORD id = LOWORD(wParam);
+        if (id == IDOK && ctx) {
+            BOOL ok = FALSE;
+            UINT val = GetDlgItemInt(hDlg, IDC_EDIT_REFRESH, &ok, FALSE);
+            if (!ok || val < MIN_REFRESH_SEC || val > MAX_REFRESH_SEC) {
+                MessageBoxW(hDlg, WSTR("刷新间隔需在 5 到 3600 秒之间。"),
+                    WSTR("雷柏鼠标电量设置"), MB_OK | MB_ICONWARNING);
+                return TRUE;
+            }
+            if (val != ctx->refresh_sec) {
+                ctx->refresh_sec = val;
+                ctx->changed = 1;
+            }
+            EndDialog(hDlg, IDOK);
+            return TRUE;
+        }
+        if (id == IDCANCEL) {
+            EndDialog(hDlg, IDCANCEL);
+            return TRUE;
+        }
+    }
+
+    if (msg == WM_CLOSE) {
+        EndDialog(hDlg, IDCANCEL);
+        return TRUE;
+    }
+
+    if (msg == WM_DESTROY) {
+        RemovePropW(hDlg, WSTR("RBFont"));
+        return TRUE;
+    }
+
+    return FALSE;
+}
+
+static size_t AppendDlgWstr(uint8_t* buf, size_t pos, const WCHAR* s) {
+    while (*s) {
+        *(WCHAR*)(buf + pos) = *s++;
+        pos += sizeof(WCHAR);
+    }
+    *(WCHAR*)(buf + pos) = 0;
+    return pos + sizeof(WCHAR);
+}
+
 static int32_t TM_ABI Plugin_ShowOptionsDialog(void* self, void* hParent) {
-    (void)self; (void)hParent;
-    return OR_OPTION_NOT_PROVIDED;
+    uint8_t tmplBuf[256];
+    DLGTEMPLATE* dt;
+    size_t pos;
+    OptionsDialogCtx ctx;
+    INT_PTR res;
+    (void)self;
+
+    EnsurePluginStarted();
+    mem_zero(&ctx, sizeof(ctx));
+    EnterCriticalSection(&g_lock);
+    ctx.refresh_sec = g_refresh_seconds;
+    LeaveCriticalSection(&g_lock);
+
+    mem_zero(tmplBuf, sizeof(tmplBuf));
+    dt = (DLGTEMPLATE*)tmplBuf;
+    dt->style = DS_SETFONT | DS_MODALFRAME | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU;
+    dt->cdit = 0;
+    dt->x = 0;
+    dt->y = 0;
+    dt->cx = 220;
+    dt->cy = 88;
+
+    pos = sizeof(DLGTEMPLATE);
+    *(WORD*)(tmplBuf + pos) = 0; pos += sizeof(WORD); /* no menu */
+    *(WORD*)(tmplBuf + pos) = 0; pos += sizeof(WORD); /* default dialog class */
+    pos = AppendDlgWstr(tmplBuf, pos, WSTR("雷柏鼠标电量设置"));
+    *(WORD*)(tmplBuf + pos) = 9; pos += sizeof(WORD); /* 9pt font */
+    pos = AppendDlgWstr(tmplBuf, pos, WSTR("Microsoft YaHei UI"));
+
+    res = DialogBoxIndirectParamW(
+        g_hModule, dt, (HWND)hParent, (DLGPROC)OptionsDlgProc, (LPARAM)&ctx);
+    if (res == IDOK && ctx.changed) {
+        EnterCriticalSection(&g_lock);
+        g_refresh_seconds = ctx.refresh_sec;
+        LeaveCriticalSection(&g_lock);
+        SaveSettingsToIni();
+        SyncUiStrings(1);
+        return OR_OPTION_CHANGED;
+    }
+    return OR_OPTION_UNCHANGED;
 }
 
 static const WCHAR* TM_ABI Plugin_GetInfo(void* self, int32_t index) {
