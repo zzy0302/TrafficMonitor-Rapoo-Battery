@@ -21,12 +21,13 @@
 
 #include "tm_plugin_abi.h"
 #include "rapoo_hid.h"
+#include "rapoo_models.h"
 
 #ifndef HIDP_STATUS_SUCCESS
 #define HIDP_STATUS_SUCCESS ((NTSTATUS)0x00110000L)
 #endif
 
-#define PLUGIN_VERSION          "1.1.0"
+#define PLUGIN_VERSION          "1.2.0"
 #define PLUGIN_REPO_URL         "https://github.com/zzy0302/TrafficMonitor-Rapoo-Battery"
 #define PLUGIN_INI_NAME         "RapooBattery.ini"
 
@@ -93,6 +94,16 @@ static void wstr_cat(WCHAR* dst, size_t cap, const WCHAR* src) {
     size_t len = wstr_len(dst);
     if (len + 1 >= cap) return;
     wstr_copy(dst + len, cap - len, src);
+}
+
+static void wstr_cat_ascii(WCHAR* dst, size_t cap, const char* src) {
+    size_t pos;
+    if (!dst || !src || cap == 0) return;
+    pos = wstr_len(dst);
+    while (*src && pos + 1 < cap) {
+        dst[pos++] = (WCHAR)(uint8_t)(*src++);
+    }
+    dst[pos] = 0;
 }
 
 static void wstr_append_int(WCHAR* dst, size_t cap, int32_t val) {
@@ -745,8 +756,15 @@ static void EnsurePluginStarted(void) {
  * ========================================================================= */
 
 static void FormatTooltipText(const MouseSharedState* snap) {
+    const char* model = LookupRapooModel(snap->usb_pid);
     g_tooltip_text[0] = 0;
-    wstr_cat(g_tooltip_text, 256, WSTR("雷柏鼠标: "));
+    if (model) {
+        wstr_cat(g_tooltip_text, 256, WSTR("雷柏 "));
+        wstr_cat_ascii(g_tooltip_text, 256, model);
+        wstr_cat(g_tooltip_text, 256, WSTR(": "));
+    } else {
+        wstr_cat(g_tooltip_text, 256, WSTR("雷柏鼠标: "));
+    }
 
     if (g_disp_has_percent && g_disp_percent >= 0 && g_disp_percent <= 100) {
         wstr_append_int(g_tooltip_text, 256, g_disp_percent);
@@ -846,19 +864,23 @@ static void SyncUiStrings(int forceNow) {
 }
 
 static void FormatDetailMessage(WCHAR* msg, size_t cap, const MouseSharedState* snap, uint32_t refreshSec, uint64_t now) {
+    const char* model = LookupRapooModel(snap->usb_pid);
+
     msg[0] = 0;
+    if (model) {
+        wstr_cat(msg, cap, WSTR("鼠标型号: 雷柏 "));
+        wstr_cat_ascii(msg, cap, model);
+        wstr_cat(msg, cap, WSTR("\r\n"));
+    }
+
     wstr_cat(msg, cap, WSTR("设备状态: "));
     wstr_cat(msg, cap, snap->receiver_online ? WSTR("已连接\r\n") : WSTR("未检测到接收器\r\n"));
 
     if (snap->usb_pid != 0) {
-        wstr_cat(msg, cap, WSTR("USB ID: 24AE:"));
+        wstr_cat(msg, cap, WSTR("连接方式: "));
+        wstr_cat(msg, cap, (snap->usb_pid >= RAPOO_WIRED_PID_MIN) ? WSTR("USB 有线 (24AE:") : WSTR("2.4G 接收器 (24AE:"));
         wstr_append_hex16(msg, cap, snap->usb_pid);
-        if (snap->product_name[0]) {
-            wstr_cat(msg, cap, WSTR(" ("));
-            wstr_cat(msg, cap, snap->product_name);
-            wstr_cat(msg, cap, WSTR(")"));
-        }
-        wstr_cat(msg, cap, WSTR("\r\n"));
+        wstr_cat(msg, cap, WSTR(")\r\n"));
     }
 
     wstr_cat(msg, cap, WSTR("当前电量: "));
@@ -1065,39 +1087,50 @@ static HWND CreateDlgCtrlDlu(
     return hCtrl;
 }
 
-static void FormatOptionsStatusLine(WCHAR* buf, size_t cap) {
+static void FormatOptionsDeviceLines(WCHAR* modelBuf, size_t modelCap, WCHAR* stateBuf, size_t stateCap) {
     MouseSharedState snap;
+    const char* model;
     EnterCriticalSection(&g_lock);
     snap = g_state;
     LeaveCriticalSection(&g_lock);
 
-    buf[0] = 0;
-    if (!snap.receiver_online && !snap.has_percent) {
-        wstr_cat(buf, cap, WSTR("未检测到接收器"));
-        return;
+    modelBuf[0] = 0;
+    stateBuf[0] = 0;
+    model = LookupRapooModel(snap.usb_pid);
+
+    if (model) {
+        wstr_cat(modelBuf, modelCap, WSTR("雷柏 "));
+        wstr_cat_ascii(modelBuf, modelCap, model);
+    } else if (snap.product_name[0]) {
+        wstr_copy(modelBuf, modelCap, snap.product_name);
+    } else if (snap.receiver_online) {
+        wstr_cat(modelBuf, modelCap, WSTR("雷柏鼠标"));
+    } else {
+        wstr_cat(modelBuf, modelCap, WSTR("未检测到接收器"));
     }
     if (snap.usb_pid != 0) {
-        wstr_cat(buf, cap, WSTR("24AE:"));
-        wstr_append_hex16(buf, cap, snap.usb_pid);
-    } else if (snap.receiver_online) {
-        wstr_cat(buf, cap, WSTR("已连接"));
-    } else {
-        wstr_cat(buf, cap, WSTR("离线缓存"));
+        wstr_cat(modelBuf, modelCap, WSTR(" (24AE:"));
+        wstr_append_hex16(modelBuf, modelCap, snap.usb_pid);
+        wstr_cat(modelBuf, modelCap, (snap.usb_pid >= RAPOO_WIRED_PID_MIN) ? WSTR(" · 有线)") : WSTR(" · 2.4G)"));
     }
+
     if (snap.has_percent && snap.percent >= 0) {
-        wstr_cat(buf, cap, WSTR("  ·  "));
-        wstr_append_int(buf, cap, snap.percent);
-        wstr_cat(buf, cap, snap.charging ? WSTR("%+") : WSTR("%"));
-    }
-    if (snap.x_cpi > 0) {
-        wstr_cat(buf, cap, WSTR("  ·  "));
-        wstr_append_int(buf, cap, snap.x_cpi);
-        wstr_cat(buf, cap, WSTR(" DPI"));
-    }
-    if (snap.rf_connected && snap.rf_rssi > 0) {
-        wstr_cat(buf, cap, WSTR("  ·  -"));
-        wstr_append_int(buf, cap, snap.rf_rssi);
-        wstr_cat(buf, cap, WSTR(" dBm"));
+        wstr_append_int(stateBuf, stateCap, snap.percent);
+        wstr_cat(stateBuf, stateCap, snap.charging ? WSTR("% 充电中") : WSTR("%"));
+        if (snap.x_cpi > 0) {
+            wstr_cat(stateBuf, stateCap, WSTR("  ·  "));
+            wstr_append_int(stateBuf, stateCap, snap.x_cpi);
+            wstr_cat(stateBuf, stateCap, WSTR(" DPI"));
+        }
+        if (snap.rf_rssi > 0 && snap.conn_mode != CONN_WIRED) {
+            wstr_cat(stateBuf, stateCap, WSTR("  ·  -"));
+            wstr_append_int(stateBuf, stateCap, snap.rf_rssi);
+            wstr_cat(stateBuf, stateCap, WSTR(" dBm"));
+        }
+    } else if (snap.receiver_online) {
+        wstr_cat(stateBuf, stateCap, WSTR("等待鼠标唤醒上报"));
+    } else {
+        wstr_cat(stateBuf, stateCap, WSTR("--"));
     }
 }
 
@@ -1111,7 +1144,8 @@ static INT_PTR TM_ABI OptionsDlgProc(HWND hDlg, UINT msg, WPARAM wParam, LPARAM 
 
     if (msg == WM_INITDIALOG) {
         WCHAR numBuf[16];
-        WCHAR statusBuf[128];
+        WCHAR modelBuf[128];
+        WCHAR stateBuf[128];
         HWND hEdit;
 
         ctx = (OptionsDialogCtx*)lParam;
@@ -1120,7 +1154,7 @@ static INT_PTR TM_ABI OptionsDlgProc(HWND hDlg, UINT msg, WPARAM wParam, LPARAM 
 
         numBuf[0] = 0;
         wstr_append_int(numBuf, 16, (int32_t)ctx->refresh_sec);
-        FormatOptionsStatusLine(statusBuf, 128);
+        FormatOptionsDeviceLines(modelBuf, 128, stateBuf, 128);
 
         CreateDlgCtrlDlu(hDlg, ctx->hFont, WSTR("STATIC"), WSTR("刷新间隔 (秒):"),
             SS_LEFT, 0, 12, 15, 58, 12, -1);
@@ -1130,15 +1164,20 @@ static INT_PTR TM_ABI OptionsDlgProc(HWND hDlg, UINT msg, WPARAM wParam, LPARAM 
         CreateDlgCtrlDlu(hDlg, ctx->hFont, WSTR("STATIC"), WSTR("5 - 3600"),
             SS_LEFT, 0, 132, 15, 48, 12, -1);
 
-        CreateDlgCtrlDlu(hDlg, ctx->hFont, WSTR("STATIC"), WSTR("设备状态:"),
-            SS_LEFT, 0, 12, 37, 58, 12, -1);
-        CreateDlgCtrlDlu(hDlg, ctx->hFont, WSTR("STATIC"), statusBuf,
-            SS_LEFT, 0, 74, 37, 134, 12, -1);
+        CreateDlgCtrlDlu(hDlg, ctx->hFont, WSTR("STATIC"), WSTR("鼠标型号:"),
+            SS_LEFT, 0, 12, 36, 58, 12, -1);
+        CreateDlgCtrlDlu(hDlg, ctx->hFont, WSTR("STATIC"), modelBuf,
+            SS_LEFT, 0, 74, 36, 154, 12, -1);
+
+        CreateDlgCtrlDlu(hDlg, ctx->hFont, WSTR("STATIC"), WSTR("当前状态:"),
+            SS_LEFT, 0, 12, 54, 58, 12, -1);
+        CreateDlgCtrlDlu(hDlg, ctx->hFont, WSTR("STATIC"), stateBuf,
+            SS_LEFT, 0, 74, 54, 154, 12, -1);
 
         CreateDlgCtrlDlu(hDlg, ctx->hFont, WSTR("BUTTON"), WSTR("确定"),
-            BS_DEFPUSHBUTTON | WS_TABSTOP, 0, 106, 62, 48, 16, IDOK);
+            BS_DEFPUSHBUTTON | WS_TABSTOP, 0, 124, 78, 48, 16, IDOK);
         CreateDlgCtrlDlu(hDlg, ctx->hFont, WSTR("BUTTON"), WSTR("取消"),
-            BS_PUSHBUTTON | WS_TABSTOP, 0, 160, 62, 48, 16, IDCANCEL);
+            BS_PUSHBUTTON | WS_TABSTOP, 0, 178, 78, 48, 16, IDCANCEL);
 
         if (hEdit) {
             SendMessageW(hEdit, EM_SETLIMITTEXT, 4, 0);
@@ -1214,8 +1253,8 @@ static int32_t TM_ABI Plugin_ShowOptionsDialog(void* self, void* hParent) {
     dt->cdit = 0;
     dt->x = 0;
     dt->y = 0;
-    dt->cx = 220;
-    dt->cy = 88;
+    dt->cx = 238;
+    dt->cy = 104;
 
     pos = sizeof(DLGTEMPLATE);
     *(WORD*)(tmplBuf + pos) = 0; pos += sizeof(WORD); /* no menu */
