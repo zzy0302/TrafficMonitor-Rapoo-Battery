@@ -24,7 +24,8 @@ jobs:
       - name: Verify PE format and imports
         shell: pwsh
         run: |
-          $objdump = "C:\msys64\mingw64\bin\objdump.exe"
+          $objdump = (Get-Command objdump, x86_64-w64-mingw32-objdump, "C:\msys64\ucrt64\bin\objdump.exe", "C:\msys64\mingw64\bin\objdump.exe", "C:\msys64\usr\bin\objdump.exe" -ErrorAction SilentlyContinue | Select-Object -First 1).Source
+          if (-not $objdump) { throw "objdump not found" }
           $info = & $objdump -p dist\RapooBattery.dll
           $info | Select-String "file format|DLL Name:|TMPluginGetInstance"
           if (-not ($info | Select-String "pei-x86-64")) { throw "Not x64 PE" }
