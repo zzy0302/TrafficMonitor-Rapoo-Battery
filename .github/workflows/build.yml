@@ -1,0 +1,44 @@
+name: Build RapooBattery.dll
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build x64 DLL
+        shell: pwsh
+        run: |
+          .\build.ps1 -OutDir dist
+
+      - name: Verify PE format and imports
+        shell: pwsh
+        run: |
+          $objdump = "C:\msys64\mingw64\bin\objdump.exe"
+          $info = & $objdump -p dist\RapooBattery.dll
+          $info | Select-String "file format|DLL Name:|TMPluginGetInstance"
+          if (-not ($info | Select-String "pei-x86-64")) { throw "Not x64 PE" }
+          if (-not ($info | Select-String "TMPluginGetInstance")) { throw "Missing TMPluginGetInstance export" }
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: RapooBattery-x64
+          path: dist/RapooBattery.dll
+
+      - name: Create GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/RapooBattery.dll
+          generate_release_notes: true
